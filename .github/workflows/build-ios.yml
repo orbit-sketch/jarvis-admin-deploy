@@ -105,13 +105,19 @@ jobs:
         # (Not RCLONE_*: rclone reads every RCLONE_* variable as a flag.)
         env:
           PINNED_VERSION: v1.75.2
-          PINNED_SHA256: 610ab7d48615135dfc60b763858b11a426a0d3d1160c1bb76fb0ae6011b02edd
+          PINNED_SHA256_ARM64: 610ab7d48615135dfc60b763858b11a426a0d3d1160c1bb76fb0ae6011b02edd
+          PINNED_SHA256_AMD64: 574e1f31cf1c464e5fb0325cb66fcbdeaf1efa1802bd9b17f13c256fd74b6561
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/rclone"; mkdir -p "$dir/bin"
-          zip="rclone-${PINNED_VERSION}-osx-arm64.zip"
+          case "$(uname -m)" in
+            arm64)  arch=arm64; sum="$PINNED_SHA256_ARM64" ;;
+            x86_64) arch=amd64; sum="$PINNED_SHA256_AMD64" ;;
+            *) echo "unsupported runner arch $(uname -m)"; exit 1 ;;
+          esac
+          zip="rclone-${PINNED_VERSION}-osx-${arch}.zip"
           curl -fsSL --retry 3 -o "$dir/$zip" "https://github.com/rclone/rclone/releases/download/${PINNED_VERSION}/${zip}"
-          echo "${PINNED_SHA256}  $dir/$zip" | shasum -a 256 -c -
+          echo "${sum}  $dir/$zip" | shasum -a 256 -c -
           unzip -q -j -o "$dir/$zip" "*/rclone" -d "$dir/bin"
           chmod 755 "$dir/bin/rclone"
           echo "$dir/bin" >> "$GITHUB_PATH"
