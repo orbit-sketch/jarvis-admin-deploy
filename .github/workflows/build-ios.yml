@@ -76,7 +76,7 @@ jobs:
     # macos-26 (Xcode 26 / Swift 6.3): expo-modules-jsi on SDK 56 ships a
     # Package.swift declaring swift-tools-version 6.2, which older Xcodes
     # cannot parse.
-    runs-on: macos-26
+    runs-on: macos-26-intel  # orbit-sketch gets no Apple-silicon hosted runners
     timeout-minutes: 120
     steps:
       - name: Require the storage secret
