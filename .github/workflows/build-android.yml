@@ -49,12 +49,16 @@ on:
         # races whenever two builds start together.
         description: "Correlation id (set by tools/buildkit; leave blank when dispatching by hand)"
         default: ""
+      fill_cache:
+        description: "Only fill the build cache: nothing is stored and no version number is used"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-${{ github.ref }}
+  group: android-${{ github.ref }}${{ inputs.fill_cache && '-fill' || '' }}
   cancel-in-progress: false
 
 env:
@@ -334,6 +338,7 @@ jobs:
           key: compiled-code-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify the artifact carries the expected signing key
+        if: ${{ !inputs.fill_cache }}
         # A build signed with any other key is one Play will reject, and the
         # mistake only shows up at upload time. Comparing the certificate here
         # costs a second and turns it into a build failure instead.
@@ -371,6 +376,7 @@ jobs:
           echo "signing certificate matches the declared upload key"
 
       - name: Upload to private storage
+        if: ${{ !inputs.fill_cache }}
         # The artifact goes to private R2 storage instead of GitHub Actions
         # artifacts, which on a PUBLIC repo are downloadable by anyone.
         env:
