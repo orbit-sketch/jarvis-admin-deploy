@@ -193,6 +193,46 @@ jobs:
         with:
           packages: platform-tools build-tools;36.0.0
 
+      - name: Fetch what earlier builds left (encrypted)
+        # Any run in this public repository can restore its caches, pull requests
+        # included. So one file holds everything, Gradle's downloads too (their
+        # names would list the private tree's libraries), and it is encrypted with
+        # the BUILD_CACHE_KEY secret, which pull requests from forks never get.
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/compiled.age
+          key: compiled-code-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: compiled-code-${{ runner.os }}-
+
+      - name: Unlock what earlier builds left
+        # A cache problem must never stop a release: it only means a full compile.
+        continue-on-error: true
+        env:
+          BUILD_CACHE_KEY: ${{ secrets.BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/compiled.age"
+          if [ -z "${BUILD_CACHE_KEY:-}" ]; then
+            echo "::warning::BUILD_CACHE_KEY is not set, so everything is compiled from scratch"
+            rm -f "$file"; exit 0
+          fi
+          curl -fsSL --retry 3 --max-time 120 -o "$RUNNER_TEMP/ccache.tgz" https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-linux-x86_64-glibc.tar.gz
+          echo "239cfd2344a3de92629c7a517fea55f6d81f72bfcfae16075e6415628a57202a  $RUNNER_TEMP/ccache.tgz" | sha256sum -c - >/dev/null
+          mkdir -p "$RUNNER_TEMP/ccache"; tar -xzf "$RUNNER_TEMP/ccache.tgz" -C "$RUNNER_TEMP/ccache" --strip-components=1
+          sudo install -m 755 "$(find "$RUNNER_TEMP/ccache" -type f -name ccache | head -1)" /usr/local/bin/ccache
+          mkdir -p "$HOME/.gradle"; echo "org.gradle.caching=true" >> "$HOME/.gradle/gradle.properties"
+          # These two make CMake compile through ccache; no app file changes.
+          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"; } >> "$GITHUB_ENV"
+          [ -s "$file" ] || { echo "nothing left by an earlier build"; exit 0; }
+          key="$RUNNER_TEMP/build-cache.key"; (umask 077; printf '%s\n' "$BUILD_CACHE_KEY" > "$key")
+          if "$RUNNER_TEMP/silent-bin/age" -d -i "$key" "$file" | tar --zstd -x -C "$HOME"; then
+            echo "unlocked $(stat -c%s "$file") bytes"
+          else
+            echo "::warning::what earlier builds left could not be opened, so everything is compiled from scratch"
+            rm -rf "$HOME/.cache/ccache" "$HOME/.gradle/caches/build-cache-1" "$HOME/.gradle/caches/modules-2" "$HOME/.gradle/wrapper"
+          fi
+          rm -f "$key" "$file"
+
       - name: Install dependencies
         working-directory: ${{ env.SRC }}
         run: python3 "$QUIET_RUN" npm-ci -- npm ci --no-audit --no-fund
@@ -232,6 +272,16 @@ jobs:
           # heap when they fan out together on a hosted runner. Give D8 enough
           # room while limiting concurrency so the runner itself stays stable.
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.workers.max=2"
+          CCACHE_DIR: /home/runner/.cache/ccache
+          CCACHE_MAXSIZE: 1G
+          # The NDK is installed again for every build: compare its version, not its file date.
+          CCACHE_COMPILERCHECK: "%compiler% --version"
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+          # Native code for real phones only. The default also compiles x86 and
+          # x86_64, which are for emulators. Set here and not in the app config:
+          # that would change the app's update fingerprint. armeabi-v7a stays,
+          # older 32-bit phones need it.
+          ORG_GRADLE_PROJECT_reactNativeArchitectures: arm64-v8a,armeabi-v7a
           # Native symbols and source maps are not uploaded from this harness.
           SENTRY_DISABLE_AUTO_UPLOAD: "true"
         run: |
@@ -256,6 +306,32 @@ jobs:
             -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
           cp "$out" "$RUNNER_TEMP/app.$FORMAT"
           ls -lh "$RUNNER_TEMP/app.$FORMAT"
+
+      - name: Lock what the next build can use
+        continue-on-error: true
+        env:
+          BUILD_CACHE_KEY: ${{ secrets.BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${BUILD_CACHE_KEY:-}" ] || exit 0
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          ccache -s || true
+          mkdir -p "$CCACHE_DIR" "$HOME/.gradle/caches/build-cache-1" "$HOME/.gradle/caches/modules-2" "$HOME/.gradle/wrapper"
+          find "$HOME/.gradle/caches/build-cache-1" -type f -mtime +7 -delete
+          key="$RUNNER_TEMP/build-cache.key"; (umask 077; printf '%s\n' "$BUILD_CACHE_KEY" > "$key")
+          tar --zstd -c -C "$HOME" .cache/ccache .gradle/caches/build-cache-1 .gradle/caches/modules-2 .gradle/wrapper \
+            | "$RUNNER_TEMP/silent-bin/age" -e -i "$key" -o "$RUNNER_TEMP/compiled.age" || rm -f "$RUNNER_TEMP/compiled.age"
+          rm -f "$key"
+          [ -s "$RUNNER_TEMP/compiled.age" ] || { echo "::warning::nothing was kept for the next build"; exit 1; }
+          [ "$(head -c 21 "$RUNNER_TEMP/compiled.age")" = "age-encryption.org/v1" ] || { rm -f "$RUNNER_TEMP/compiled.age"; echo "::error::the file for the next build was not encrypted"; exit 1; }
+          echo "locked $(stat -c%s "$RUNNER_TEMP/compiled.age") bytes"
+
+      - name: Keep it for the next build (encrypted)
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/compiled.age
+          key: compiled-code-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify the artifact carries the expected signing key
         # A build signed with any other key is one Play will reject, and the
@@ -342,7 +418,7 @@ jobs:
 
       - name: Scrub credentials from the runner
         if: always()
-        run: rm -rf "$RUNNER_TEMP/upload.jks" "$RUNNER_TEMP/rclone.conf" "$RUNNER_TEMP/private-logs" "$HOME/.npm/_logs" || true
+        run: rm -rf "$RUNNER_TEMP/build-cache.key" "$RUNNER_TEMP/upload.jks" "$RUNNER_TEMP/rclone.conf" "$RUNNER_TEMP/private-logs" "$HOME/.npm/_logs" || true
       - name: Private log
         # silent-runs v2: encrypt this job's step output for the owner (read it on inf with silent-log)
         if: always()
