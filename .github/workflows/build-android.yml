@@ -252,6 +252,27 @@ jobs:
             || { echo "::error::could not stamp versionCode into android/app/build.gradle"; exit 1; }
           echo "versionCode ${APP_BUILD_NUMBER}"
 
+      - name: Fix the update runtime before Gradle runs
+        # The app only takes over-the-air updates whose runtime (a hash of the native code) equals
+        # its own. Gradle hashes in the middle of the build, after a library has rewritten one of
+        # its own files, so the app got a runtime no update is ever published for. Take the hash
+        # from the clean tree, as the update publisher does, and put that one in the app.
+        working-directory: ${{ env.SRC }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/runtime" "$HOME/.gradle/init.d"
+          node node_modules/expo-updates/utils/build/createUpdatesResources.js android "$PWD" "$RUNNER_TEMP/runtime" only-fingerprint "$PWD/entry.ts"
+          grep -qE '^[0-9a-f]{40}$' "$RUNNER_TEMP/runtime/fingerprint" || { echo "::error::no update runtime for this source"; exit 1; }
+          cat > "$HOME/.gradle/init.d/update-runtime.gradle" <<'GRADLE'
+          allprojects { project ->
+            project.tasks.matching { it.name ==~ /create.*UpdatesResources/ }.configureEach { task ->
+              task.doLast {
+                new File(task.assetDir.get().asFile, 'fingerprint').text = new File(System.getenv('RUNNER_TEMP'), 'runtime/fingerprint').text
+              }
+            }
+          }
+          GRADLE
+
       - name: Write the upload keystore from secrets
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -336,6 +357,17 @@ jobs:
         with:
           path: ${{ runner.temp }}/compiled.age
           key: compiled-code-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify the app takes updates for this source
+        if: ${{ !inputs.fill_cache }}
+        env:
+          FORMAT: ${{ inputs.format }}
+        run: |
+          set -euo pipefail
+          [ "$FORMAT" = apk ] && path=assets/fingerprint || path=base/assets/fingerprint
+          want=$(cat "$RUNNER_TEMP/runtime/fingerprint"); got=$(unzip -p "$RUNNER_TEMP/app.$FORMAT" "$path")
+          [ "$got" = "$want" ] || { echo "::error::The app has another update runtime than its source, so it would never get an update"; exit 1; }
+          echo "update runtime matches the source"
 
       - name: Verify the artifact carries the expected signing key
         if: ${{ !inputs.fill_cache }}
